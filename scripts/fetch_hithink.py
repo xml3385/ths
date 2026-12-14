@@ -16,14 +16,14 @@ import urllib.parse
 import urllib.request
 
 BASE_URL = "https://fuyao.aicubes.cn"
-USER_AGENT = "hithink-github-actions-bridge/1.1"
+USER_AGENT = "hithink-github-actions-bridge/1.2"
 SHANGHAI_TZ = datetime.timezone(datetime.timedelta(hours=8))
 MAX_WORKERS = 4
 
-# 核心宽基与行业指数（用于大盘与板块快照）
+# 核心宽基与行业指数（用于大盘与板块快照，共 7 只 <= 10 批量上限）
 CORE_INDICES = "000001.SH,399001.SZ,399006.SZ,000688.SH,899050.BJ,000300.SH,000852.SH"
 # 核心宽基与行业 ETF（用于周度量价与折溢价追踪）
-CORE_ETFS = ",".join([
+CORE_ETF_LIST = [
     "510300.SH",  # 沪深300ETF
     "510500.SH",  # 中证500ETF
     "560010.SH",  # 中证1000ETF广发
@@ -36,7 +36,8 @@ CORE_ETFS = ",".join([
     "159992.SZ",  # 创新药ETF
     "518880.SH",  # 黄金ETF
     "516160.SH",  # 新能源ETF
-])
+]
+CORE_ETFS = ",".join(CORE_ETF_LIST)
 
 
 def now_shanghai() -> datetime.datetime:
@@ -225,16 +226,44 @@ def collect_mode(mode: str, api_key: str) -> dict:
 
     elif mode == "weekly":
         end_date = recent_days[-1] if recent_days else today_compact
-        end_dash = f"{end_date[:4]}-{end_date[4:6]}-{end_date[6:8]}"
-        start_dt = datetime.datetime.strptime(end_dash, "%Y-%m-%d") - datetime.timedelta(days=10)
-        start_dash = start_dt.strftime("%Y-%m-%d")
+        end_dt = datetime.datetime.strptime(end_date, "%Y%m%d").replace(
+            hour=23, minute=59, second=59, tzinfo=SHANGHAI_TZ
+        )
+        start_dt = (end_dt - datetime.timedelta(days=10)).replace(hour=0, minute=0, second=0)
+        start_ms = int(start_dt.timestamp() * 1000)
+        end_ms = int(end_dt.timestamp() * 1000)
 
-        ds.update(run_batch([
-            ("index_historical_batch", "/api/a-share-index/prices/historical-batch", {"thscodes": CORE_INDICES, "start_date": start_dash, "end_date": end_dash}, None, "item"),
-            ("etf_market_snapshot", "/api/fund/market/snapshot", {"thscodes": CORE_ETFS}, None, "item"),
-            ("etf_historical_batch", "/api/fund/market/historical-batch", {"thscodes": CORE_ETFS, "start_date": start_dash, "end_date": end_dash}, None, "item"),
+        etf_batch_1 = ",".join(CORE_ETF_LIST[:10])
+        etf_batch_2 = ",".join(CORE_ETF_LIST[10:])
+
+        batch_tasks: list[tuple[str, str, dict | None, int | None, str]] = [
+            ("index_historical_batch", "/api/a-share-index/prices/historical-batch", {"thscodes": CORE_INDICES, "interval": "1d", "start": start_ms, "end": end_ms}, None, "item"),
+            ("etf_market_snapshot", "/api/fund/market/snapshot", {"thscode": CORE_ETFS}, None, "item"),
+            ("etf_historical_batch_1", "/api/fund/market/historical-batch", {"thscodes": etf_batch_1, "interval": "1d", "start": start_ms, "end": end_ms}, None, "item"),
             ("topic_hot_list", "/api/news/topic/hot-list", {"limit": 10}, None, "items"),
-        ], api_key))
+        ]
+        if etf_batch_2:
+            batch_tasks.append(
+                ("etf_historical_batch_2", "/api/fund/market/historical-batch", {"thscodes": etf_batch_2, "interval": "1d", "start": start_ms, "end": end_ms}, None, "item")
+            )
+
+        raw_weekly = run_batch(batch_tasks, api_key)
+        ds["index_historical_batch"] = raw_weekly["index_historical_batch"]
+        ds["etf_market_snapshot"] = raw_weekly["etf_market_snapshot"]
+        ds["topic_hot_list"] = raw_weekly["topic_hot_list"]
+
+        b1 = raw_weekly.get("etf_historical_batch_1") or {}
+        b2 = raw_weekly.get("etf_historical_batch_2") or {}
+        if b1.get("ok"):
+            merged_items = list((b1.get("data") or {}).get("item") or [])
+            if b2.get("ok"):
+                merged_items.extend((b2.get("data") or {}).get("item") or [])
+            ds["etf_historical_batch"] = {
+                "ok": True,
+                "data": {"interval": "1d", "adjust": None, "item": merged_items},
+            }
+        else:
+            ds["etf_historical_batch"] = b1
 
     return result
 
