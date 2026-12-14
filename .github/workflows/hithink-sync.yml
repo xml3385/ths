@@ -1,0 +1,66 @@
+name: HiThink Finance -> Google Drive Sync
+
+on:
+  schedule:
+    # 以下均为 UTC 时间（北京时间 = UTC + 8 小时），比 Gemini 对应定时任务提前约 5~10 分钟运行
+    - cron: '50 0 * * 1-5'   # 北京时间 08:50 盘前
+    - cron: '26 1 * * 1-5'   # 北京时间 09:26 集合竞价
+    - cron: '31 3 * * 1-5'   # 北京时间 11:31 午盘
+    - cron: '31 6 * * 1-5'   # 北京时间 14:31 尾盘
+    - cron: '6 7 * * 1-5'    # 北京时间 15:06 盘后速览
+    - cron: '20 9 * * 1-5'   # 北京时间 17:20 盘后深度复盘
+    - cron: '40 0 * * 0'     # 北京时间周日 08:40 周度新概念与ETF
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: '手动测试模式'
+        required: true
+        default: 'post_deep'
+        type: choice
+        options:
+          - premarket
+          - auction
+          - midday
+          - tail
+          - post_quick
+          - post_deep
+          - weekly
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Resolve sync mode
+        id: resolve
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            MODE="${{ github.event.inputs.mode }}"
+          else
+            case "${{ github.event.schedule }}" in
+              "50 0 * * 1-5") MODE="premarket" ;;
+              "26 1 * * 1-5") MODE="auction" ;;
+              "31 3 * * 1-5") MODE="midday" ;;
+              "31 6 * * 1-5") MODE="tail" ;;
+              "6 7 * * 1-5")  MODE="post_quick" ;;
+              "20 9 * * 1-5") MODE="post_deep" ;;
+              "40 0 * * 0")   MODE="weekly" ;;
+              *) MODE="post_quick" ;;
+            esac
+          fi
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch HiThink data and upload to Google Drive
+        env:
+          HITHINK_FINANCE_API_KEY: ${{ secrets.HITHINK_FINANCE_API_KEY }}
+          GDRIVE_WEBHOOK_URL: ${{ secrets.GDRIVE_WEBHOOK_URL }}
+          GDRIVE_WEBHOOK_SECRET: ${{ secrets.GDRIVE_WEBHOOK_SECRET }}
+        run: python3 scripts/fetch_hithink.py --mode "${{ steps.resolve.outputs.mode }}"
