@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-同花顺金融数据（hithink-finance）定时采集脚本
-仅使用 Python 3 标准库，零外部依赖，适合在 GitHub Actions 中运行并同步至 Google Drive。
+同花顺金融数据（hithink-finance）定时采集脚本（并发加速版）
+仅使用 Python 3 标准库，零外部依赖，4 线程并发拉取（远低于 15 QPS 限流），适合在 GitHub Actions 中运行并同步至 Google Drive。
 """
 
 import argparse
+import concurrent.futures
 import datetime
 import json
 import os
@@ -15,8 +16,9 @@ import urllib.parse
 import urllib.request
 
 BASE_URL = "https://fuyao.aicubes.cn"
-USER_AGENT = "hithink-github-actions-bridge/1.0"
+USER_AGENT = "hithink-github-actions-bridge/1.1"
 SHANGHAI_TZ = datetime.timezone(datetime.timedelta(hours=8))
+MAX_WORKERS = 4
 
 # 核心宽基与行业指数（用于大盘与板块快照）
 CORE_INDICES = "000001.SH,399001.SZ,399006.SZ,000688.SH,899050.BJ,000300.SH,000852.SH"
@@ -92,7 +94,7 @@ def api_get(path: str, params: dict | None, api_key: str, retries: int = 3) -> d
 def check_trading_day(api_key: str, today_yyyymmdd: str) -> tuple[bool, list[str]]:
     res = api_get("/api/a-share/calendar/trading-days", None, api_key)
     if not res.get("ok"):
-        return True, []  # 日历接口异常时不阻断，继续尝试采集
+        return True, []
     items = (res.get("data") or {}).get("item") or []
     dates = [str(x.get("date")) for x in items if x.get("date")]
     return (today_yyyymmdd in dates), dates[-10:]
@@ -107,6 +109,23 @@ def trim_list(res: dict, max_items: int = 80, key: str = "item") -> dict:
         d["total_before_trim"] = len(d[key])
         d[key] = d[key][:max_items]
     return {"ok": True, "data": d}
+
+
+def run_batch(tasks: list[tuple[str, str, dict | None, int | None, str]], api_key: str) -> dict:
+    """4 线程并发执行同批次接口拉取，并按需裁剪超长数组。"""
+    results: dict = {}
+
+    def _worker(spec: tuple[str, str, dict | None, int | None, str]):
+        name, path, params, max_items, list_key = spec
+        res = api_get(path, params, api_key)
+        if max_items is not None:
+            res = trim_list(res, max_items=max_items, key=list_key)
+        return name, res
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        for name, res in executor.map(_worker, tasks):
+            results[name] = res
+    return results
 
 
 def collect_mode(mode: str, api_key: str) -> dict:
@@ -125,66 +144,28 @@ def collect_mode(mode: str, api_key: str) -> dict:
         "datasets": {},
     }
 
-    # 非交易日（除周报模式外）跳过其余调用，节省额度
     if mode != "weekly" and not is_trading:
         return result
 
     ds = result["datasets"]
 
     if mode == "premarket":
-        ds["abnormal_monitor_list"] = api_get(
-            "/api/a-share/special-data/abnormal-monitor-list",
-            {"state": "current", "page": 1, "size": 30},
-            api_key,
-        )
-        ds["news_flash_a_share"] = trim_list(
-            api_get("/api/news/flash/list", {"tag_id": 21103, "seq": "0"}, api_key),
-            max_items=25,
-            key="items",
-        )
-        ds["news_flash_notice"] = trim_list(
-            api_get("/api/news/flash/list", {"tag_id": 34843, "seq": "0"}, api_key),
-            max_items=25,
-            key="items",
-        )
-        ds["topic_hot_list"] = api_get(
-            "/api/news/topic/hot-list",
-            {"limit": 10, "important_only": "true"},
-            api_key,
-        )
-        ds["ipo_sh_sz_subscribable"] = api_get(
-            "/api/a-share/ipo/calendar-list",
-            {"market": "sh_sz", "status": "subscribable"},
-            api_key,
-        )
-        ds["ipo_sh_sz_awaiting"] = api_get(
-            "/api/a-share/ipo/calendar-list",
-            {"market": "sh_sz", "status": "awaiting_listing"},
-            api_key,
-        )
-        ds["ipo_bj_awaiting"] = api_get(
-            "/api/a-share/ipo/calendar-list",
-            {"market": "bj", "status": "awaiting_listing"},
-            api_key,
-        )
+        ds.update(run_batch([
+            ("abnormal_monitor_list", "/api/a-share/special-data/abnormal-monitor-list", {"state": "current", "page": 1, "size": 30}, None, "item"),
+            ("news_flash_a_share", "/api/news/flash/list", {"tag_id": 21103, "seq": "0"}, 25, "items"),
+            ("news_flash_notice", "/api/news/flash/list", {"tag_id": 34843, "seq": "0"}, 25, "items"),
+            ("topic_hot_list", "/api/news/topic/hot-list", {"limit": 10, "important_only": "true"}, None, "items"),
+            ("ipo_sh_sz_subscribable", "/api/a-share/ipo/calendar-list", {"market": "sh_sz", "status": "subscribable"}, None, "item"),
+            ("ipo_sh_sz_awaiting", "/api/a-share/ipo/calendar-list", {"market": "sh_sz", "status": "awaiting_listing"}, None, "item"),
+            ("ipo_bj_awaiting", "/api/a-share/ipo/calendar-list", {"market": "bj", "status": "awaiting_listing"}, None, "item"),
+        ], api_key))
 
     elif mode == "auction":
-        ds["index_snapshot"] = api_get(
-            "/api/a-share-index/prices/snapshot",
-            {"thscodes": CORE_INDICES},
-            api_key,
-        )
-        ds["short_term_benchmark"] = api_get(
-            "/api/a-share/auction/short-term-benchmark",
-            {"date": today_dash},
-            api_key,
-        )
-        ds["auction_opportunities"] = api_get(
-            "/api/a-share/special-data/auction-stock-opportunities",
-            {"date": today_dash, "exclude_st": "true", "page": 1, "size": 20},
-            api_key,
-        )
-        # 若短线风向标返回标的，顺带拉取其完整集合竞价快照（封单/量比/未匹配量）
+        ds.update(run_batch([
+            ("index_snapshot", "/api/a-share-index/prices/snapshot", {"thscodes": CORE_INDICES}, None, "item"),
+            ("short_term_benchmark", "/api/a-share/auction/short-term-benchmark", {"date": today_dash}, None, "item"),
+            ("auction_opportunities", "/api/a-share/special-data/auction-stock-opportunities", {"date": today_dash, "exclude_st": "true", "page": 1, "size": 20}, None, "item"),
+        ], api_key))
         bench_items = ((ds["short_term_benchmark"].get("data") or {}).get("item") or [])[:40]
         bench_codes = ",".join([x["thscode"] for x in bench_items if x.get("thscode")])
         if bench_codes:
@@ -195,190 +176,52 @@ def collect_mode(mode: str, api_key: str) -> dict:
             )
 
     elif mode == "midday":
-        ds["index_snapshot"] = api_get(
-            "/api/a-share-index/prices/snapshot",
-            {"thscodes": CORE_INDICES},
-            api_key,
-        )
-        ds["limit_up_statistics"] = api_get(
-            "/api/a-share/special-data/limit-up-statistics",
-            {"date": today_dash},
-            api_key,
-        )
-        ds["limit_up_pool"] = trim_list(
-            api_get(
-                "/api/a-share/special-data/limit-up-pool",
-                {"page": 1, "size": 100, "sort_field": "continue_day_cnt", "sort_dir": "desc"},
-                api_key,
-            ),
-            max_items=80,
-        )
-        ds["limit_down_pool"] = trim_list(
-            api_get(
-                "/api/a-share/special-data/limit-down-pool",
-                {"page": 1, "size": 50, "sort_field": "last_limit_time", "sort_dir": "desc"},
-                api_key,
-            ),
-            max_items=50,
-        )
-        ds["limit_break_pool"] = trim_list(
-            api_get(
-                "/api/a-share/special-data/limit-break-pool",
-                {"page": 1, "size": 50, "sort_field": "turnover", "sort_dir": "desc"},
-                api_key,
-            ),
-            max_items=40,
-        )
-        ds["anomaly_analysis"] = trim_list(
-            api_get(
-                "/api/a-share/special-data/anomaly-analysis-list",
-                {"tag_codes": "LIMIT_UP,LIMIT_DOWN,RAPID_RALLY,RAPID_DECLINE"},
-                api_key,
-            ),
-            max_items=50,
-        )
-        ds["hot_stock_list"] = api_get(
-            "/api/a-share/special-data/hot-stock-list",
-            {"period": "hour", "limit": 30},
-            api_key,
-        )
-        ds["skyrocket_list"] = api_get(
-            "/api/a-share/special-data/skyrocket-list",
-            {"period": "hour", "limit": 30},
-            api_key,
-        )
-        ds["news_flash_a_share"] = trim_list(
-            api_get("/api/news/flash/list", {"tag_id": 21103, "seq": "0"}, api_key),
-            max_items=25,
-            key="items",
-        )
+        ds.update(run_batch([
+            ("index_snapshot", "/api/a-share-index/prices/snapshot", {"thscodes": CORE_INDICES}, None, "item"),
+            ("limit_up_statistics", "/api/a-share/special-data/limit-up-statistics", {"date": today_dash}, None, "item"),
+            ("limit_up_pool", "/api/a-share/special-data/limit-up-pool", {"page": 1, "size": 100, "sort_field": "continue_day_cnt", "sort_dir": "desc"}, 80, "item"),
+            ("limit_down_pool", "/api/a-share/special-data/limit-down-pool", {"page": 1, "size": 50, "sort_field": "last_limit_time", "sort_dir": "desc"}, 50, "item"),
+            ("limit_break_pool", "/api/a-share/special-data/limit-break-pool", {"page": 1, "size": 50, "sort_field": "turnover", "sort_dir": "desc"}, 40, "item"),
+            ("anomaly_analysis", "/api/a-share/special-data/anomaly-analysis-list", {"tag_codes": "LIMIT_UP,LIMIT_DOWN,RAPID_RALLY,RAPID_DECLINE"}, 50, "item"),
+            ("hot_stock_list", "/api/a-share/special-data/hot-stock-list", {"period": "hour", "limit": 30}, None, "item"),
+            ("skyrocket_list", "/api/a-share/special-data/skyrocket-list", {"period": "hour", "limit": 30}, None, "item"),
+            ("news_flash_a_share", "/api/news/flash/list", {"tag_id": 21103, "seq": "0"}, 25, "items"),
+        ], api_key))
 
     elif mode == "tail":
-        ds["abnormal_monitor_list"] = api_get(
-            "/api/a-share/special-data/abnormal-monitor-list",
-            {"state": "current", "page": 1, "size": 30},
-            api_key,
-        )
-        ds["limit_up_statistics"] = api_get(
-            "/api/a-share/special-data/limit-up-statistics",
-            {"date": today_dash},
-            api_key,
-        )
-        ds["limit_break_pool"] = trim_list(
-            api_get(
-                "/api/a-share/special-data/limit-break-pool",
-                {"page": 1, "size": 50, "sort_field": "turnover", "sort_dir": "desc"},
-                api_key,
-            ),
-            max_items=40,
-        )
-        ds["skyrocket_list"] = api_get(
-            "/api/a-share/special-data/skyrocket-list",
-            {"period": "hour", "limit": 30},
-            api_key,
-        )
-        ds["news_flash_a_share"] = trim_list(
-            api_get("/api/news/flash/list", {"tag_id": 21103, "seq": "0"}, api_key),
-            max_items=20,
-            key="items",
-        )
+        ds.update(run_batch([
+            ("abnormal_monitor_list", "/api/a-share/special-data/abnormal-monitor-list", {"state": "current", "page": 1, "size": 30}, None, "item"),
+            ("limit_up_statistics", "/api/a-share/special-data/limit-up-statistics", {"date": today_dash}, None, "item"),
+            ("limit_break_pool", "/api/a-share/special-data/limit-break-pool", {"page": 1, "size": 50, "sort_field": "turnover", "sort_dir": "desc"}, 40, "item"),
+            ("skyrocket_list", "/api/a-share/special-data/skyrocket-list", {"period": "hour", "limit": 30}, None, "item"),
+            ("news_flash_a_share", "/api/news/flash/list", {"tag_id": 21103, "seq": "0"}, 20, "items"),
+        ], api_key))
 
     elif mode == "post_quick":
-        ds["index_snapshot"] = api_get(
-            "/api/a-share-index/prices/snapshot",
-            {"thscodes": CORE_INDICES},
-            api_key,
-        )
-        ds["limit_up_statistics"] = api_get(
-            "/api/a-share/special-data/limit-up-statistics",
-            {"date": today_dash},
-            api_key,
-        )
-        ds["limit_up_pool"] = trim_list(
-            api_get(
-                "/api/a-share/special-data/limit-up-pool",
-                {"page": 1, "size": 150, "sort_field": "continue_day_cnt", "sort_dir": "desc"},
-                api_key,
-            ),
-            max_items=120,
-        )
-        ds["limit_down_pool"] = trim_list(
-            api_get(
-                "/api/a-share/special-data/limit-down-pool",
-                {"page": 1, "size": 80, "sort_field": "last_limit_time", "sort_dir": "desc"},
-                api_key,
-            ),
-            max_items=60,
-        )
-        ds["limit_break_pool"] = trim_list(
-            api_get(
-                "/api/a-share/special-data/limit-break-pool",
-                {"page": 1, "size": 80, "sort_field": "turnover", "sort_dir": "desc"},
-                api_key,
-            ),
-            max_items=50,
-        )
-        ds["hot_stock_list"] = api_get(
-            "/api/a-share/special-data/hot-stock-list",
-            {"period": "day", "limit": 30},
-            api_key,
-        )
+        ds.update(run_batch([
+            ("index_snapshot", "/api/a-share-index/prices/snapshot", {"thscodes": CORE_INDICES}, None, "item"),
+            ("limit_up_statistics", "/api/a-share/special-data/limit-up-statistics", {"date": today_dash}, None, "item"),
+            ("limit_up_pool", "/api/a-share/special-data/limit-up-pool", {"page": 1, "size": 150, "sort_field": "continue_day_cnt", "sort_dir": "desc"}, 120, "item"),
+            ("limit_down_pool", "/api/a-share/special-data/limit-down-pool", {"page": 1, "size": 80, "sort_field": "last_limit_time", "sort_dir": "desc"}, 60, "item"),
+            ("limit_break_pool", "/api/a-share/special-data/limit-break-pool", {"page": 1, "size": 80, "sort_field": "turnover", "sort_dir": "desc"}, 50, "item"),
+            ("hot_stock_list", "/api/a-share/special-data/hot-stock-list", {"period": "day", "limit": 30}, None, "item"),
+        ], api_key))
 
     elif mode == "post_deep":
-        ds["index_snapshot"] = api_get(
-            "/api/a-share-index/prices/snapshot",
-            {"thscodes": CORE_INDICES},
-            api_key,
-        )
-        ds["limit_up_statistics"] = api_get(
-            "/api/a-share/special-data/limit-up-statistics",
-            {"date": today_dash},
-            api_key,
-        )
-        ds["limit_up_pool"] = trim_list(
-            api_get(
-                "/api/a-share/special-data/limit-up-pool",
-                {"page": 1, "size": 150, "sort_field": "continue_day_cnt", "sort_dir": "desc"},
-                api_key,
-            ),
-            max_items=120,
-        )
-        ds["limit_down_pool"] = trim_list(
-            api_get(
-                "/api/a-share/special-data/limit-down-pool",
-                {"page": 1, "size": 80, "sort_field": "last_limit_time", "sort_dir": "desc"},
-                api_key,
-            ),
-            max_items=60,
-        )
-        ds["limit_break_pool"] = trim_list(
-            api_get(
-                "/api/a-share/special-data/limit-break-pool",
-                {"page": 1, "size": 80, "sort_field": "turnover", "sort_dir": "desc"},
-                api_key,
-            ),
-            max_items=50,
-        )
-        ds["limit_up_ladder"] = api_get("/api/a-share/special-data/limit-up-ladder", None, api_key)
-        # 仅保留近 3 个交易日的连板天梯矩阵，控制文件体积
+        ds.update(run_batch([
+            ("index_snapshot", "/api/a-share-index/prices/snapshot", {"thscodes": CORE_INDICES}, None, "item"),
+            ("limit_up_statistics", "/api/a-share/special-data/limit-up-statistics", {"date": today_dash}, None, "item"),
+            ("limit_up_pool", "/api/a-share/special-data/limit-up-pool", {"page": 1, "size": 150, "sort_field": "continue_day_cnt", "sort_dir": "desc"}, 120, "item"),
+            ("limit_down_pool", "/api/a-share/special-data/limit-down-pool", {"page": 1, "size": 80, "sort_field": "last_limit_time", "sort_dir": "desc"}, 60, "item"),
+            ("limit_break_pool", "/api/a-share/special-data/limit-break-pool", {"page": 1, "size": 80, "sort_field": "turnover", "sort_dir": "desc"}, 50, "item"),
+            ("limit_up_ladder", "/api/a-share/special-data/limit-up-ladder", None, None, "item"),
+            ("dragon_tiger_list", "/api/a-share/special-data/dragon-tiger-list", {"date": today_dash, "limit": 50}, None, "stock_items"),
+            ("abnormal_monitor_list", "/api/a-share/special-data/abnormal-monitor-list", {"state": "current", "page": 1, "size": 30}, None, "item"),
+            ("hot_stock_list", "/api/a-share/special-data/hot-stock-list", {"period": "day", "limit": 30}, None, "item"),
+        ], api_key))
         if ds["limit_up_ladder"].get("ok") and isinstance(ds["limit_up_ladder"].get("data"), dict):
             ladder_items = ds["limit_up_ladder"]["data"].get("item") or []
             ds["limit_up_ladder"]["data"]["item"] = ladder_items[:3]
-        ds["dragon_tiger_list"] = api_get(
-            "/api/a-share/special-data/dragon-tiger-list",
-            {"date": today_dash, "limit": 50},
-            api_key,
-        )
-        ds["abnormal_monitor_list"] = api_get(
-            "/api/a-share/special-data/abnormal-monitor-list",
-            {"state": "current", "page": 1, "size": 30},
-            api_key,
-        )
-        ds["hot_stock_list"] = api_get(
-            "/api/a-share/special-data/hot-stock-list",
-            {"period": "day", "limit": 30},
-            api_key,
-        )
 
     elif mode == "weekly":
         end_date = recent_days[-1] if recent_days else today_compact
@@ -386,26 +229,12 @@ def collect_mode(mode: str, api_key: str) -> dict:
         start_dt = datetime.datetime.strptime(end_dash, "%Y-%m-%d") - datetime.timedelta(days=10)
         start_dash = start_dt.strftime("%Y-%m-%d")
 
-        ds["index_historical_batch"] = api_get(
-            "/api/a-share-index/prices/historical-batch",
-            {"thscodes": CORE_INDICES, "start_date": start_dash, "end_date": end_dash},
-            api_key,
-        )
-        ds["etf_market_snapshot"] = api_get(
-            "/api/fund/market/snapshot",
-            {"thscodes": CORE_ETFS},
-            api_key,
-        )
-        ds["etf_historical_batch"] = api_get(
-            "/api/fund/market/historical-batch",
-            {"thscodes": CORE_ETFS, "start_date": start_dash, "end_date": end_dash},
-            api_key,
-        )
-        ds["topic_hot_list"] = api_get(
-            "/api/news/topic/hot-list",
-            {"limit": 10},
-            api_key,
-        )
+        ds.update(run_batch([
+            ("index_historical_batch", "/api/a-share-index/prices/historical-batch", {"thscodes": CORE_INDICES, "start_date": start_dash, "end_date": end_dash}, None, "item"),
+            ("etf_market_snapshot", "/api/fund/market/snapshot", {"thscodes": CORE_ETFS}, None, "item"),
+            ("etf_historical_batch", "/api/fund/market/historical-batch", {"thscodes": CORE_ETFS, "start_date": start_dash, "end_date": end_dash}, None, "item"),
+            ("topic_hot_list", "/api/news/topic/hot-list", {"limit": 10}, None, "items"),
+        ], api_key))
 
     return result
 
@@ -415,7 +244,7 @@ def push_to_gdrive(webhook_url: str, secret: str, filename: str, payload: dict) 
         {
             "secret": secret,
             "filename": filename,
-            "content": json.dumps(payload, ensure_ascii=False, indent=2),
+            "content": json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
         },
         ensure_ascii=False,
     ).encode("utf-8")
@@ -434,6 +263,7 @@ def push_to_gdrive(webhook_url: str, secret: str, filename: str, payload: dict) 
 
 
 def main() -> int:
+    t0 = time.monotonic()
     parser = argparse.ArgumentParser(description="Fetch HiThink Finance data and sync to Google Drive.")
     parser.add_argument(
         "--mode",
@@ -450,10 +280,12 @@ def main() -> int:
 
     payload = collect_mode(args.mode, api_key)
     filename = f"hithink_latest_{args.mode}.json"
-    serialized = json.dumps(payload, ensure_ascii=False)
+    serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    fetch_sec = time.monotonic() - t0
     print(
         f"[{args.mode}] date={payload['trade_date']} trading_day={payload['is_trading_day']} "
-        f"datasets={list(payload['datasets'].keys())} bytes={len(serialized.encode('utf-8'))}"
+        f"datasets={list(payload['datasets'].keys())} bytes={len(serialized.encode('utf-8'))} "
+        f"fetch_time={fetch_sec:.2f}s"
     )
 
     if args.dry_run:
@@ -465,8 +297,9 @@ def main() -> int:
         print("ERROR: 缺少环境变量 GDRIVE_WEBHOOK_URL 或 GDRIVE_WEBHOOK_SECRET", file=sys.stderr)
         return 1
 
+    t1 = time.monotonic()
     resp = push_to_gdrive(webhook_url, webhook_secret, filename, payload)
-    print("Drive sync response:", json.dumps(resp, ensure_ascii=False))
+    print(f"Drive sync ({time.monotonic() - t1:.2f}s):", json.dumps(resp, ensure_ascii=False))
     if not resp.get("ok"):
         return 2
     return 0
